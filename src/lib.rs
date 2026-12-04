@@ -61,19 +61,11 @@ pub use receiving::Client;
 use transport::error::{Result, classify, protocol_error};
 #[cfg(feature = "default")]
 use transport::{
-    Arrived, Configured, Directions, Transport, kept::Kept, sender::Sender, serving::Serving,
-    socket,
+    Arrived, Carrier, Configured, Directions, Transport, kept::Kept, sender::Sender,
+    serving::Serving, socket,
 };
 #[cfg(feature = "default")]
 use xcore::settings::Settings;
-
-/// UDP datagrams with EDNS, or TCP with a length prefix.
-#[cfg(feature = "default")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Carrier {
-    Udp,
-    Tcp,
-}
 
 #[cfg(feature = "default")]
 pub struct DnsTransport {
@@ -271,6 +263,12 @@ impl Transport for DnsTransport {
         transport::Waiting::Waits("the socket or listener waits for an update")
     }
 
+    /// The carrier its settings chose, UDP unless they say `tcp`: a Receive
+    /// Location binds that one alone ([`Configured::listening`]).
+    fn listens_over(&self) -> Carrier {
+        self.carrier
+    }
+
     /// The TCP clients turned away at their own connection
     /// (`transport::serving`); a datagram turns nobody away.
     fn turned_away(&self) -> transport::Turned {
@@ -370,6 +368,17 @@ mod tests {
         assert_eq!(built.carrier, Carrier::Tcp);
         let built = DnsTransport::open("0.0.0.0:53", Applies::Receive, &[]).expect("built");
         assert_eq!(built.carrier, Carrier::Udp);
+        assert_eq!(
+            built.listens_over(),
+            Carrier::Udp,
+            "a Receive Location over UDP"
+        );
+        let built = DnsTransport::open("0.0.0.0:53", Applies::Receive, &given[2..]).expect("built");
+        assert_eq!(
+            built.listens_over(),
+            Carrier::Tcp,
+            "and over TCP where it says"
+        );
         let given = [("name".to_string(), Given::Text("feed.".to_string()))];
         let Err(refused) = DnsTransport::open("0.0.0.0:53", Applies::Receive, &given) else {
             panic!("name is a send setting");

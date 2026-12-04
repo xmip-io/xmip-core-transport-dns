@@ -14,6 +14,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 
 use net::ceiling;
 use transport::ArrivalIdentity;
+use transport::Carrier;
 use transport::Configured;
 use transport::Transport;
 use transport::error::{Result, TransportError, protocol_error};
@@ -21,8 +22,8 @@ use transport::held::Held;
 use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback, poke};
 use transport::socket;
 
+use crate::DnsTransport;
 use crate::message::{self, MAX_MESSAGE, Message, UDP_EDNS};
-use crate::{Carrier, DnsTransport};
 
 /// The zone the loopback updates, and the name it adds under.
 const LOOPBACK_ZONE: &str = "xmip.example.";
