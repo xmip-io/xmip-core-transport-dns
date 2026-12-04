@@ -3,7 +3,7 @@ name = "xmip-core-transport-dns"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-dns"
+repository = "https://github.com/xmip-io/xmip-core-transport-dns"
 description = "DNS transport: one dynamic update is one Stream, its TXT payload the bytes and the zone and name the address; UDP with EDNS or TCP. RFC 1035 and RFC 2136. A xmip-core-transport technology."
 publish.workspace = true
 
