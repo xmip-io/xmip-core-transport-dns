@@ -70,8 +70,8 @@ pub use receiving::Client;
 use transport::error::{Result, classify, protocol_error};
 #[cfg(feature = "default")]
 use transport::{
-    Arrived, Carrier, Configured, Directions, Transport, kept::Kept, sender::Sender,
-    serving::Serving, socket,
+    Arrived, Carrier, Configured, Directions, Transport, configured::Keeping, kept::Kept,
+    sender::Sender, serving::Serving, socket,
 };
 #[cfg(feature = "default")]
 use xcore::settings::Settings;
@@ -337,17 +337,13 @@ impl Configured for DnsTransport {
         Ok(transport)
     }
 
-    /// Each TCP client's turn on a Receive Location taking at most `turn`.
-    fn turning_within(mut self, turn: Duration) -> Self {
-        self.connections = self.connections.turning_within(turn);
-        self
-    }
-
-    /// Each callers turn on a Receive Location counted on clock.
-    fn timed_by(mut self, clock: &std::sync::Arc<dyn xcore::Clock>) -> Self {
-        self.connections = self.connections.timed_by(clock);
-        self
-    }
+    /// The listener a receive over TCP takes from, and each TCP client's
+    /// turn on it.
+    const KEPT: Option<Keeping<Self>> = Some(Keeping {
+        kept: |me| &me.connections,
+        kept_mut: |me| &mut me.connections,
+        bind: Self::bind_tcp,
+    });
 
     /// What every receive takes from, bound where a Receive Location
     /// listens: a datagram socket, or a listener over TCP.
