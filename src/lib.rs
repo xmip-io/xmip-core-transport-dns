@@ -349,20 +349,17 @@ impl Configured for DnsTransport {
 mod tests {
     use super::*;
     use std::net::TcpStream;
-    use xcore::settings::{Applies, Given};
+    use xcore::settings::{Applies, given};
 
     #[test]
     fn dns_declares_its_settings_and_reads_through_them() {
-        assert_eq!(DnsTransport::SETTINGS.problems(), Vec::<String>::new());
-        let given = [
-            ("zone".to_string(), Given::Text("example.com.".to_string())),
-            (
-                "name".to_string(),
-                Given::Text("feed.example.com.".to_string()),
-            ),
-            ("carrier".to_string(), Given::Text("tcp".to_string())),
+        DnsTransport::SETTINGS.assert_sound();
+        let settings = [
+            given("zone", "example.com."),
+            given("name", "feed.example.com."),
+            given("carrier", "tcp"),
         ];
-        let built = DnsTransport::open("0.0.0.0:0", Applies::Send, &given).expect("built");
+        let built = DnsTransport::open("0.0.0.0:0", Applies::Send, &settings).expect("built");
         assert_eq!(built.zone, "example.com.");
         assert_eq!(built.name, "feed.example.com.");
         assert_eq!(built.carrier, Carrier::Tcp);
@@ -373,14 +370,15 @@ mod tests {
             Carrier::Udp,
             "a Receive Location over UDP"
         );
-        let built = DnsTransport::open("0.0.0.0:53", Applies::Receive, &given[2..]).expect("built");
+        let built =
+            DnsTransport::open("0.0.0.0:53", Applies::Receive, &settings[2..]).expect("built");
         assert_eq!(
             built.listens_over(),
             Carrier::Tcp,
             "and over TCP where it says"
         );
-        let given = [("name".to_string(), Given::Text("feed.".to_string()))];
-        let Err(refused) = DnsTransport::open("0.0.0.0:53", Applies::Receive, &given) else {
+        let settings = [given("name", "feed.")];
+        let Err(refused) = DnsTransport::open("0.0.0.0:53", Applies::Receive, &settings) else {
             panic!("name is a send setting");
         };
         assert!(refused.message.contains("\"name\""), "{}", refused.message);
