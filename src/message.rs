@@ -10,7 +10,8 @@ use crate::label::{read_name, write_name};
 use transport::error::{Result, protocol_error};
 
 use crate::record::{
-    CLASS_IN, Record, RecordData, TYPE_OPT, TYPE_SOA, TYPE_TXT, field16, past, rdata, read_record,
+    CLASS_IN, Record, RecordData, TYPE_OPT, TYPE_SOA, TYPE_TXT, field16, past, read_record,
+    write_rdata,
 };
 
 /// The payload size this transport advertises in its OPT record.
@@ -54,12 +55,13 @@ pub struct Message {
 
 impl Message {
     /// A query for `kind` records at `name`, id 0 as mDNS queries carry;
-    /// a unicast resolver sets its own.
+    /// a unicast resolver sets its own. The name is taken, so one built for
+    /// the query moves in uncopied.
     #[must_use]
-    pub fn query(name: &str, kind: u16) -> Self {
+    pub fn query(name: impl Into<String>, kind: u16) -> Self {
         Self {
             questions: vec![Question {
-                name: name.to_string(),
+                name: name.into(),
                 kind,
                 class: CLASS_IN,
             }],
@@ -149,12 +151,14 @@ impl Message {
     }
 
     /// The response to `self`: same id, opcode and question, `rcode` set.
+    /// The message is taken, its questions moved into the response; every
+    /// caller answers a message it has done with.
     #[must_use]
-    pub fn response(&self, rcode: u16) -> Self {
+    pub fn response(self, rcode: u16) -> Self {
         Self {
             id: self.id,
             flags: FLAG_RESPONSE | (self.flags & 0x7800) | (rcode & 0x0f),
-            questions: self.questions.clone(),
+            questions: self.questions,
             ..Self::default()
         }
     }
@@ -205,11 +209,17 @@ pub fn encode(message: &Message) -> Result<Vec<u8>> {
         out.extend_from_slice(&record.kind.to_be_bytes());
         out.extend_from_slice(&record.class.to_be_bytes());
         out.extend_from_slice(&record.ttl.to_be_bytes());
-        let rdata = rdata(&record.data)?;
-        let length = u16::try_from(rdata.len())
+        // The rdata is written in place, after room for its length, which is
+        // set once the rdata is.
+        let at = out.len();
+        out.extend_from_slice(&[0; 2]);
+        write_rdata(&mut out, &record.data)?;
+        let written = out.len().saturating_sub(at).saturating_sub(2);
+        let length = u16::try_from(written)
             .map_err(|over| protocol_error(format!("rdata over what a record carries: {over}")))?;
-        out.extend_from_slice(&length.to_be_bytes());
-        out.extend_from_slice(&rdata);
+        if let Some(field) = out.get_mut(at..).and_then(<[u8]>::first_chunk_mut) {
+            *field = length.to_be_bytes();
+        }
     }
     if out.len() > MAX_MESSAGE {
         return Err(protocol_error("a message over what DNS can frame"));

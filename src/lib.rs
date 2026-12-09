@@ -52,7 +52,8 @@ pub mod record;
 
 #[cfg(feature = "default")]
 use std::{
-    io::{Read, Write},
+    borrow::Cow,
+    io::{self, IoSlice, Read, Write},
     net::{TcpListener, UdpSocket},
     sync::atomic::{AtomicU16, Ordering},
     time::Duration,
@@ -211,13 +212,14 @@ impl DnsTransport {
         }
     }
 
-    fn resolve<'a>(&'a self, target: &'a str) -> (&'a str, &'a str, String) {
+    /// The address, the name and the zone `target` names: the configured
+    /// zone lent, copied only where the target names one of its own.
+    fn resolve<'a>(&'a self, target: &'a str) -> (&'a str, &'a str, Cow<'a, str>) {
+        let configured = Cow::Borrowed(self.zone.as_str());
         let Some(named) = Target::under(Self::SCHEMES, target) else {
-            return (target, &self.name, self.zone.clone());
+            return (target, &self.name, configured);
         };
-        let zone = named
-            .query_value("zone")
-            .unwrap_or_else(|| self.zone.clone());
+        let zone = named.query_value("zone").map_or(configured, Cow::Owned);
         let name = if named.path().is_empty() {
             &self.name
         } else {
@@ -248,12 +250,22 @@ fn write_framed(stream: &mut impl Write, bytes: &[u8]) -> Result<()> {
             "a message over what its length prefix holds: {over}"
         ))
     })?;
-    stream
-        .write_all(&length.to_be_bytes())
-        .map_err(|e| classify("writing the length", &e))?;
-    stream
-        .write_all(bytes)
-        .map_err(|e| classify("writing the message", &e))?;
+    let length = length.to_be_bytes();
+    // The length and the message go out in one write, one segment where the
+    // stream takes both; the flush stays, the peer answering each message.
+    let mut parts = [IoSlice::new(&length), IoSlice::new(bytes)];
+    let mut left: &mut [IoSlice<'_>] = &mut parts;
+    while !left.is_empty() {
+        match stream.write_vectored(left) {
+            Ok(0) => {
+                let ended = io::Error::from(io::ErrorKind::WriteZero);
+                return Err(classify("writing the message", &ended));
+            }
+            Ok(written) => IoSlice::advance_slices(&mut left, written),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(classify("writing the message", &e)),
+        }
+    }
     stream
         .flush()
         .map_err(|e| classify("flushing the message", &e))

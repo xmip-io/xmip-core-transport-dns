@@ -57,14 +57,13 @@ pub struct Record {
     pub data: RecordData,
 }
 
-/// The rdata `data` is written as.
+/// Write the rdata `data` is written as onto `out`.
 ///
 /// # Errors
 /// A name too long, or a TXT string over 255 bytes.
-pub(crate) fn rdata(data: &RecordData) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
+pub(crate) fn write_rdata(out: &mut Vec<u8>, data: &RecordData) -> Result<()> {
     match data {
-        RecordData::Ptr(target) => write_name(&mut out, target)?,
+        RecordData::Ptr(target) => write_name(out, target)?,
         RecordData::Srv {
             priority,
             weight,
@@ -74,7 +73,7 @@ pub(crate) fn rdata(data: &RecordData) -> Result<Vec<u8>> {
             for value in [priority, weight, port] {
                 out.extend_from_slice(&value.to_be_bytes());
             }
-            write_name(&mut out, target)?;
+            write_name(out, target)?;
         }
         RecordData::Txt(strings) => {
             for string in strings {
@@ -89,7 +88,7 @@ pub(crate) fn rdata(data: &RecordData) -> Result<Vec<u8>> {
         RecordData::Aaaa(address) => out.extend_from_slice(&address.octets()),
         RecordData::Other(bytes) => out.extend_from_slice(bytes),
     }
-    Ok(out)
+    Ok(())
 }
 
 /// One record at `at`, and where the next begins.
