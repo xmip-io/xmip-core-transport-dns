@@ -1,4 +1,13 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        reason = "reads DNS a Party sent: a length or offset that does not fit is refused, never \
+                  a panic; the tests index bytes they wrote themselves"
+    )
+)]
 
 //! Streams that travel as DNS dynamic updates. One UPDATE is one Stream: the
 //! TXT record it adds carries the bytes, and the zone and owner name it
@@ -68,6 +77,7 @@ use transport::{
 use xcore::settings::Settings;
 
 #[cfg(feature = "default")]
+#[derive(Debug)]
 pub struct DnsTransport {
     bind: String,
     zone: String,
@@ -176,7 +186,7 @@ impl DnsTransport {
                     let read = socket
                         .recv(&mut buffer)
                         .map_err(|e| classify("awaiting the answer", &e))?;
-                    message::decode(&buffer[..read])
+                    message::decode(buffer.get(..read).unwrap_or_default())
                 })?
             }
             Carrier::Tcp => {
@@ -233,7 +243,11 @@ fn read_framed(stream: &mut impl Read) -> Result<Message> {
 
 #[cfg(feature = "default")]
 fn write_framed(stream: &mut impl Write, bytes: &[u8]) -> Result<()> {
-    let length = u16::try_from(bytes.len()).unwrap_or(u16::MAX);
+    let length = u16::try_from(bytes.len()).map_err(|over| {
+        protocol_error(format!(
+            "a message over what its length prefix holds: {over}"
+        ))
+    })?;
     stream
         .write_all(&length.to_be_bytes())
         .map_err(|e| classify("writing the length", &e))?;
@@ -408,8 +422,7 @@ mod tests {
         stopped
             .write_all(&[0, 40, 0, 1, 0x28])
             .expect("half an update");
-        let at = address.clone();
-        let sender = std::thread::spawn(move || node().over(Carrier::Tcp).send(&at, b"after"));
+        let sender = std::thread::spawn(move || node().over(Carrier::Tcp).send(&address, b"after"));
         let began = std::time::Instant::now();
         let mut arrived = receiver.receive().expect("the next client");
         let took = began.elapsed();
@@ -456,9 +469,7 @@ mod tests {
     fn an_update_over_udp_carries_the_payload_and_is_answered() {
         let far_end = node();
         let (socket, address) = far_end.bind_udp().expect("binding");
-        let payload: Vec<u8> = (0..3000)
-            .map(|i| u8::try_from(i % 251).unwrap_or(0))
-            .collect();
+        let payload = Vec::from_fn(3000, |i| u8::try_from(i % 251).unwrap_or(0));
         let sent = payload.clone();
         let sender = std::thread::spawn(move || {
             let near = node();

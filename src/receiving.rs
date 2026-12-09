@@ -35,6 +35,7 @@ use crate::{DnsTransport, read_framed, write_framed};
 
 /// One TCP client's connection: read within each turn, and kept between
 /// its updates where a Receive Location serves it.
+#[derive(Debug)]
 pub struct Client {
     reader: BufReader<Within>,
     writer: TcpStream,
@@ -89,10 +90,8 @@ impl DnsTransport {
     pub fn receive_datagram(&self, socket: &UdpSocket) -> Result<Arrived> {
         let mut buffer = vec![0u8; UDP_EDNS];
         loop {
-            let (read, peer) = socket
-                .recv_from(&mut buffer)
-                .map_err(|e| classify("receiving a datagram", &e))?;
-            let message = message::decode(&buffer[..read])?;
+            let (datagram, peer) = socket::receive_datagram(socket, &mut buffer)?;
+            let message = message::decode(datagram)?;
             match self.judge(peer, &message) {
                 Ok(origin) => {
                     let answering = Datagram::to(socket, peer)?;
@@ -100,7 +99,8 @@ impl DnsTransport {
                     let acknowledgement = Acknowledgement::deferred(move |verdict| {
                         answering.send(&message::encode(&message.response(rcode_of(verdict)))?)
                     });
-                    return Ok(Arrived::whole(origin, payload, acknowledgement).from_peer(peer));
+                    let arrived = Arrived::whole(origin, payload, acknowledgement);
+                    return Ok(arrived.observing_peer(peer));
                 }
                 Err(rcode) => {
                     let answer = message::encode(&message.response(rcode))?;
@@ -182,7 +182,7 @@ impl DnsTransport {
             })
         });
         Ok(Turn::Taken(
-            Arrived::whole(origin, payload, acknowledgement).from_peer(client.peer),
+            Arrived::whole(origin, payload, acknowledgement).observing_peer(client.peer),
         ))
     }
 
@@ -192,11 +192,17 @@ impl DnsTransport {
         if message.opcode() != message::OPCODE_UPDATE {
             return Err(message::RCODE_NOTIMP);
         }
-        let zone = message.questions.first().map_or("", |q| q.name.as_str());
+        let zone = message
+            .questions
+            .first()
+            .map_or_default(|q| q.name.as_str());
         if !self.zone.is_empty() && !zone.eq_ignore_ascii_case(&self.zone) {
             return Err(message::RCODE_REFUSED);
         }
-        let name = message.authority.first().map_or("", |r| r.name.as_str());
+        let name = message
+            .authority
+            .first()
+            .map_or_default(|r| r.name.as_str());
         Ok(format!("dns://{peer}/{name}?zone={zone}&id={}", message.id))
     }
 }

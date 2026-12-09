@@ -10,7 +10,7 @@ use crate::label::{read_name, write_name};
 use transport::error::{Result, protocol_error};
 
 use crate::record::{
-    CLASS_IN, Record, RecordData, TYPE_OPT, TYPE_SOA, TYPE_TXT, field16, rdata, read_record,
+    CLASS_IN, Record, RecordData, TYPE_OPT, TYPE_SOA, TYPE_TXT, field16, past, rdata, read_record,
 };
 
 /// The payload size this transport advertises in its OPT record.
@@ -191,7 +191,8 @@ pub fn encode(message: &Message) -> Result<Vec<u8>> {
         message.authority.len(),
         message.additional.len(),
     ] {
-        let count = u16::try_from(section).map_err(|_| protocol_error("a section too long"))?;
+        let count = u16::try_from(section)
+            .map_err(|over| protocol_error(format!("a section too long: {over}")))?;
         out.extend_from_slice(&count.to_be_bytes());
     }
     for question in &message.questions {
@@ -206,7 +207,7 @@ pub fn encode(message: &Message) -> Result<Vec<u8>> {
         out.extend_from_slice(&record.ttl.to_be_bytes());
         let rdata = rdata(&record.data)?;
         let length = u16::try_from(rdata.len())
-            .map_err(|_| protocol_error("rdata over what a record carries"))?;
+            .map_err(|over| protocol_error(format!("rdata over what a record carries: {over}")))?;
         out.extend_from_slice(&length.to_be_bytes());
         out.extend_from_slice(&rdata);
     }
@@ -226,26 +227,22 @@ pub fn decode(bytes: &[u8]) -> Result<Message> {
     if bytes.len() < 12 {
         return Err(protocol_error("a message shorter than its header"));
     }
-    let counts = [
-        field16(bytes, 4)?,
-        field16(bytes, 6)?,
-        field16(bytes, 8)?,
-        field16(bytes, 10)?,
-    ];
+    let asked = field16(bytes, 4)?;
+    let counts = [field16(bytes, 6)?, field16(bytes, 8)?, field16(bytes, 10)?];
     let mut at = 12;
     let mut questions = Vec::new();
-    for _ in 0..counts[0] {
+    for _ in 0..asked {
         let (text, next) = read_name(bytes, at)?;
         questions.push(Question {
             name: text,
             kind: field16(bytes, next)?,
-            class: field16(bytes, next + 2)?,
+            class: field16(bytes, past(next, 2)?)?,
         });
-        at = next + 4;
+        at = past(next, 4)?;
     }
     let mut sections: [Vec<Record>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    for (section, count) in sections.iter_mut().zip(&counts[1..]) {
-        for _ in 0..*count {
+    for (section, count) in sections.iter_mut().zip(counts) {
+        for _ in 0..count {
             let (record, next) = read_record(bytes, at)?;
             section.push(record);
             at = next;
@@ -266,6 +263,7 @@ pub fn decode(bytes: &[u8]) -> Result<Message> {
 mod tests {
     use super::*;
     use crate::record::{BIT_UNICAST, CLASS_ANY, TYPE_A, TYPE_AAAA, TYPE_PTR, TYPE_SRV};
+    use std::assert_matches;
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     fn record(name: &str, kind: u16, data: RecordData) -> Record {
@@ -280,9 +278,7 @@ mod tests {
 
     #[test]
     fn an_update_round_trips_and_its_payload_reads_back() {
-        let payload: Vec<u8> = (0..600)
-            .map(|i| u8::try_from(i % 256).unwrap_or(0))
-            .collect();
+        let payload = Vec::from_fn(600, |i| u8::try_from(i % 256).unwrap_or(0));
         let update =
             Message::update_adding_txt(0x1234, "xmip.example.", "probe.", &payload).with_edns();
         let bytes = encode(&update).expect("encode");
@@ -386,13 +382,14 @@ mod tests {
         assert_eq!(message.answers[0].data, RecordData::Ptr("x.a.b.".into()));
         let mut looping = bytes.clone();
         looping[21] = 21; // points at itself
-        assert!(decode(&looping).is_err(), "pointer at itself");
-        assert!(decode(&bytes[..11]).is_err(), "short header");
-        assert!(decode(&bytes[..25]).is_err(), "short section");
+        assert_matches!(decode(&looping), Err(_), "pointer at itself");
+        assert_matches!(decode(&bytes[..11]), Err(_), "short header");
+        assert_matches!(decode(&bytes[..25]), Err(_), "short section");
         let short_a =
             Message::authoritative(0, vec![record("n.", TYPE_A, RecordData::Other(vec![1]))]);
-        assert!(
-            decode(&encode(&short_a).expect("encode")).is_err(),
+        assert_matches!(
+            decode(&encode(&short_a).expect("encode")),
+            Err(_),
             "A of one byte"
         );
         // A TXT string cut short was read as far as it went until 2026-09-24.
@@ -400,21 +397,22 @@ mod tests {
             0,
             vec![record("n.", TYPE_TXT, RecordData::Other(vec![5, b'a']))],
         );
-        assert!(
-            decode(&encode(&bad_txt).expect("encode")).is_err(),
+        assert_matches!(
+            decode(&encode(&bad_txt).expect("encode")),
+            Err(_),
             "TXT string cut"
         );
         let long_label = "x".repeat(64);
-        assert!(encode(&Message::query(&long_label, TYPE_PTR)).is_err());
+        assert_matches!(encode(&Message::query(&long_label, TYPE_PTR)), Err(_));
         let long_txt = RecordData::Txt(vec![vec![b'y'; 256]]);
-        assert!(
+        assert_matches!(
             encode(&Message::authoritative(
                 0,
                 vec![record("n.", TYPE_TXT, long_txt)]
-            ))
-            .is_err()
+            )),
+            Err(_)
         );
         let too_big = Message::update_adding_txt(1, "z.", "n", &vec![0; 70_000]);
-        assert!(encode(&too_big).is_err());
+        assert_matches!(encode(&too_big), Err(_));
     }
 }

@@ -17,13 +17,15 @@ const MAX_HOPS: usize = 32;
 /// # Errors
 /// A label over 63 bytes, or a name over 255.
 pub fn write_name(out: &mut Vec<u8>, text: &str) -> Result<()> {
-    let mut total = 0;
+    let mut total: usize = 0;
     for label in text.split('.').filter(|l| !l.is_empty()) {
         let length = u8::try_from(label.len())
             .ok()
             .filter(|l| *l <= 63)
             .ok_or_else(|| protocol_error(format!("{label:?} is longer than a label may be")))?;
-        total += usize::from(length) + 1;
+        // A sum that saturates is far past the 254 a name is held to below,
+        // so it is refused there.
+        total = total.saturating_add(usize::from(length)).saturating_add(1);
         out.push(length);
         out.extend_from_slice(label.as_bytes());
     }
@@ -44,32 +46,32 @@ pub fn read_name(bytes: &[u8], at: usize) -> Result<(String, usize)> {
     let mut labels = Vec::new();
     let mut cursor = at;
     let mut next = None;
-    let mut hops = 0;
+    let mut hops: usize = 0;
     loop {
         let length = *bytes.get(cursor).ok_or_else(short)?;
+        let after = cursor.checked_add(1).ok_or_else(short)?;
         if length & 0xc0 == 0xc0 {
-            let low = *bytes.get(cursor + 1).ok_or_else(short)?;
+            let low = *bytes.get(after).ok_or_else(short)?;
             let pointer = usize::from(u16::from_be_bytes([length & 0x3f, low]));
             if pointer >= cursor || hops > MAX_HOPS {
                 return Err(protocol_error("a compression pointer that loops"));
             }
-            next.get_or_insert(cursor + 2);
+            next.get_or_insert(after.checked_add(1).ok_or_else(short)?);
             cursor = pointer;
-            hops += 1;
+            hops = hops.saturating_add(1);
             continue;
         }
         if length > 63 {
             return Err(protocol_error("a label over 63 bytes"));
         }
-        cursor += 1;
+        cursor = after;
         if length == 0 {
             break;
         }
-        let label = bytes
-            .get(cursor..cursor + usize::from(length))
-            .ok_or_else(short)?;
+        let end = cursor.checked_add(usize::from(length)).ok_or_else(short)?;
+        let label = bytes.get(cursor..end).ok_or_else(short)?;
         labels.push(String::from_utf8_lossy(label).into_owned());
-        cursor += usize::from(length);
+        cursor = end;
     }
     let mut text = labels.join(".");
     if !text.is_empty() {
@@ -85,6 +87,7 @@ fn short() -> TransportError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn a_name_round_trips_and_the_root_is_one_empty_label() {
@@ -120,15 +123,15 @@ mod tests {
 
     #[test]
     fn what_is_not_a_name_is_refused() {
-        assert!(read_name(&[0xc0, 0], 0).is_err(), "a pointer at itself");
-        assert!(read_name(&[1, b'a', 0xc0, 5], 0).is_err(), "forward");
-        assert!(read_name(&[0xc0], 0).is_err(), "half a pointer");
-        assert!(read_name(&[64], 0).is_err(), "a label over 63");
-        assert!(read_name(&[3, b'a'], 0).is_err(), "cut short");
-        assert!(read_name(&[], 0).is_err(), "nothing");
+        assert_matches!(read_name(&[0xc0, 0], 0), Err(_), "a pointer at itself");
+        assert_matches!(read_name(&[1, b'a', 0xc0, 5], 0), Err(_), "forward");
+        assert_matches!(read_name(&[0xc0], 0), Err(_), "half a pointer");
+        assert_matches!(read_name(&[64], 0), Err(_), "a label over 63");
+        assert_matches!(read_name(&[3, b'a'], 0), Err(_), "cut short");
+        assert_matches!(read_name(&[], 0), Err(_), "nothing");
         let mut out = Vec::new();
-        assert!(write_name(&mut out, &"x".repeat(64)).is_err(), "label");
+        assert_matches!(write_name(&mut out, &"x".repeat(64)), Err(_), "label");
         let long = vec!["y".repeat(63); 5].join(".");
-        assert!(write_name(&mut out, &long).is_err(), "name over 255");
+        assert_matches!(write_name(&mut out, &long), Err(_), "name over 255");
     }
 }
