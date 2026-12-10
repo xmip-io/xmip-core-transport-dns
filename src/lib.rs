@@ -1,4 +1,13 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        reason = "reads DNS a Party sent: a length or offset that does not fit is refused, never \
+                  a panic; the tests index bytes they wrote themselves"
+    )
+)]
 
 //! Streams that travel as DNS dynamic updates. One UPDATE is one Stream: the
 //! TXT record it adds carries the bytes, and the zone and owner name it
@@ -43,7 +52,8 @@ pub mod record;
 
 #[cfg(feature = "default")]
 use std::{
-    io::{Read, Write},
+    borrow::Cow,
+    io::{self, IoSlice, Read, Write},
     net::{TcpListener, UdpSocket},
     sync::atomic::{AtomicU16, Ordering},
     time::Duration,
@@ -61,13 +71,14 @@ pub use receiving::Client;
 use transport::error::{Result, classify, protocol_error};
 #[cfg(feature = "default")]
 use transport::{
-    Arrived, Carrier, Configured, Directions, Transport, kept::Kept, sender::Sender,
-    serving::Serving, socket,
+    Arrived, Carrier, Configured, Directions, Transport, configured::Keeping, kept::Kept,
+    sender::Sender, serving::Serving, socket,
 };
 #[cfg(feature = "default")]
 use xcore::settings::Settings;
 
 #[cfg(feature = "default")]
+#[derive(Debug)]
 pub struct DnsTransport {
     bind: String,
     zone: String,
@@ -176,7 +187,7 @@ impl DnsTransport {
                     let read = socket
                         .recv(&mut buffer)
                         .map_err(|e| classify("awaiting the answer", &e))?;
-                    message::decode(&buffer[..read])
+                    message::decode(buffer.get(..read).unwrap_or_default())
                 })?
             }
             Carrier::Tcp => {
@@ -201,13 +212,14 @@ impl DnsTransport {
         }
     }
 
-    fn resolve<'a>(&'a self, target: &'a str) -> (&'a str, &'a str, String) {
+    /// The address, the name and the zone `target` names: the configured
+    /// zone lent, copied only where the target names one of its own.
+    fn resolve<'a>(&'a self, target: &'a str) -> (&'a str, &'a str, Cow<'a, str>) {
+        let configured = Cow::Borrowed(self.zone.as_str());
         let Some(named) = Target::under(Self::SCHEMES, target) else {
-            return (target, &self.name, self.zone.clone());
+            return (target, &self.name, configured);
         };
-        let zone = named
-            .query_value("zone")
-            .unwrap_or_else(|| self.zone.clone());
+        let zone = named.query_value("zone").map_or(configured, Cow::Owned);
         let name = if named.path().is_empty() {
             &self.name
         } else {
@@ -233,13 +245,27 @@ fn read_framed(stream: &mut impl Read) -> Result<Message> {
 
 #[cfg(feature = "default")]
 fn write_framed(stream: &mut impl Write, bytes: &[u8]) -> Result<()> {
-    let length = u16::try_from(bytes.len()).unwrap_or(u16::MAX);
-    stream
-        .write_all(&length.to_be_bytes())
-        .map_err(|e| classify("writing the length", &e))?;
-    stream
-        .write_all(bytes)
-        .map_err(|e| classify("writing the message", &e))?;
+    let length = u16::try_from(bytes.len()).map_err(|over| {
+        protocol_error(format!(
+            "a message over what its length prefix holds: {over}"
+        ))
+    })?;
+    let length = length.to_be_bytes();
+    // The length and the message go out in one write, one segment where the
+    // stream takes both; the flush stays, the peer answering each message.
+    let mut parts = [IoSlice::new(&length), IoSlice::new(bytes)];
+    let mut left: &mut [IoSlice<'_>] = &mut parts;
+    while !left.is_empty() {
+        match stream.write_vectored(left) {
+            Ok(0) => {
+                let ended = io::Error::from(io::ErrorKind::WriteZero);
+                return Err(classify("writing the message", &ended));
+            }
+            Ok(written) => IoSlice::advance_slices(&mut left, written),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(classify("writing the message", &e)),
+        }
+    }
     stream
         .flush()
         .map_err(|e| classify("flushing the message", &e))
@@ -323,17 +349,13 @@ impl Configured for DnsTransport {
         Ok(transport)
     }
 
-    /// Each TCP client's turn on a Receive Location taking at most `turn`.
-    fn turning_within(mut self, turn: Duration) -> Self {
-        self.connections = self.connections.turning_within(turn);
-        self
-    }
-
-    /// Each callers turn on a Receive Location counted on clock.
-    fn timed_by(mut self, clock: &std::sync::Arc<dyn xcore::Clock>) -> Self {
-        self.connections = self.connections.timed_by(clock);
-        self
-    }
+    /// The listener a receive over TCP takes from, and each TCP client's
+    /// turn on it.
+    const KEPT: Option<Keeping<Self>> = Some(Keeping {
+        kept: |me| &me.connections,
+        kept_mut: |me| &mut me.connections,
+        bind: Self::bind_tcp,
+    });
 
     /// What every receive takes from, bound where a Receive Location
     /// listens: a datagram socket, or a listener over TCP.
@@ -406,8 +428,7 @@ mod tests {
         stopped
             .write_all(&[0, 40, 0, 1, 0x28])
             .expect("half an update");
-        let at = address.clone();
-        let sender = std::thread::spawn(move || node().over(Carrier::Tcp).send(&at, b"after"));
+        let sender = std::thread::spawn(move || node().over(Carrier::Tcp).send(&address, b"after"));
         let began = std::time::Instant::now();
         let mut arrived = receiver.receive().expect("the next client");
         let took = began.elapsed();
@@ -454,9 +475,7 @@ mod tests {
     fn an_update_over_udp_carries_the_payload_and_is_answered() {
         let far_end = node();
         let (socket, address) = far_end.bind_udp().expect("binding");
-        let payload: Vec<u8> = (0..3000)
-            .map(|i| u8::try_from(i % 251).unwrap_or(0))
-            .collect();
+        let payload = Vec::from_fn(3000, |i| u8::try_from(i % 251).unwrap_or(0));
         let sent = payload.clone();
         let sender = std::thread::spawn(move || {
             let near = node();

@@ -57,14 +57,13 @@ pub struct Record {
     pub data: RecordData,
 }
 
-/// The rdata `data` is written as.
+/// Write the rdata `data` is written as onto `out`.
 ///
 /// # Errors
 /// A name too long, or a TXT string over 255 bytes.
-pub(crate) fn rdata(data: &RecordData) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
+pub(crate) fn write_rdata(out: &mut Vec<u8>, data: &RecordData) -> Result<()> {
     match data {
-        RecordData::Ptr(target) => write_name(&mut out, target)?,
+        RecordData::Ptr(target) => write_name(out, target)?,
         RecordData::Srv {
             priority,
             weight,
@@ -74,12 +73,13 @@ pub(crate) fn rdata(data: &RecordData) -> Result<Vec<u8>> {
             for value in [priority, weight, port] {
                 out.extend_from_slice(&value.to_be_bytes());
             }
-            write_name(&mut out, target)?;
+            write_name(out, target)?;
         }
         RecordData::Txt(strings) => {
             for string in strings {
-                let length = u8::try_from(string.len())
-                    .map_err(|_| protocol_error("a TXT string over 255 bytes"))?;
+                let length = u8::try_from(string.len()).map_err(|over| {
+                    protocol_error(format!("a TXT string over 255 bytes: {over}"))
+                })?;
                 out.push(length);
                 out.extend_from_slice(string);
             }
@@ -88,7 +88,7 @@ pub(crate) fn rdata(data: &RecordData) -> Result<Vec<u8>> {
         RecordData::Aaaa(address) => out.extend_from_slice(&address.octets()),
         RecordData::Other(bytes) => out.extend_from_slice(bytes),
     }
-    Ok(out)
+    Ok(())
 }
 
 /// One record at `at`, and where the next begins.
@@ -98,12 +98,18 @@ pub(crate) fn rdata(data: &RecordData) -> Result<Vec<u8>> {
 /// not shaped as that type.
 pub(crate) fn read_record(bytes: &[u8], at: usize) -> Result<(Record, usize)> {
     let (text, next) = read_name(bytes, at)?;
-    let kind = field16(bytes, next)?;
-    let class = field16(bytes, next + 2)?;
-    let ttl = u32::from(field16(bytes, next + 4)?) << 16 | u32::from(field16(bytes, next + 6)?);
-    let length = usize::from(field16(bytes, next + 8)?);
-    let start = next + 10;
-    let raw = bytes.get(start..start + length).ok_or_else(short)?;
+    let fixed = bytes
+        .get(next..)
+        .and_then(<[u8]>::first_chunk::<10>)
+        .ok_or_else(short)?;
+    let [k0, k1, c0, c1, t0, t1, t2, t3, l0, l1] = *fixed;
+    let kind = u16::from_be_bytes([k0, k1]);
+    let class = u16::from_be_bytes([c0, c1]);
+    let ttl = u32::from_be_bytes([t0, t1, t2, t3]);
+    let length = usize::from(u16::from_be_bytes([l0, l1]));
+    let start = past(next, fixed.len())?;
+    let end = past(start, length)?;
+    let raw = bytes.get(start..end).ok_or_else(short)?;
     let data = if class & !BIT_UNICAST == CLASS_IN {
         read_data(bytes, start, raw, kind)?
     } else {
@@ -117,7 +123,7 @@ pub(crate) fn read_record(bytes: &[u8], at: usize) -> Result<(Record, usize)> {
             ttl,
             data,
         },
-        start + length,
+        end,
     ))
 }
 
@@ -130,20 +136,20 @@ fn read_data(bytes: &[u8], start: usize, raw: &[u8], kind: u16) -> Result<Record
             priority: field16(raw, 0)?,
             weight: field16(raw, 2)?,
             port: field16(raw, 4)?,
-            target: read_name(bytes, start + 6)?.0,
+            target: read_name(bytes, past(start, 6)?)?.0,
         },
         TYPE_TXT => RecordData::Txt(read_strings(raw)?),
         TYPE_A => {
-            let octets: [u8; 4] = raw
-                .try_into()
-                .map_err(|_| protocol_error("an A record that is not four bytes"))?;
-            RecordData::A(Ipv4Addr::from(octets))
+            let octets = raw
+                .as_array::<4>()
+                .ok_or_else(|| protocol_error("an A record that is not four bytes"))?;
+            RecordData::A(Ipv4Addr::from(*octets))
         }
         TYPE_AAAA => {
-            let octets: [u8; 16] = raw
-                .try_into()
-                .map_err(|_| protocol_error("an AAAA record that is not sixteen bytes"))?;
-            RecordData::Aaaa(Ipv6Addr::from(octets))
+            let octets = raw
+                .as_array::<16>()
+                .ok_or_else(|| protocol_error("an AAAA record that is not sixteen bytes"))?;
+            RecordData::Aaaa(Ipv6Addr::from(*octets))
         }
         _ => RecordData::Other(raw.to_vec()),
     })
@@ -151,14 +157,13 @@ fn read_data(bytes: &[u8], start: usize, raw: &[u8], kind: u16) -> Result<Record
 
 fn read_strings(raw: &[u8]) -> Result<Vec<Vec<u8>>> {
     let mut strings = Vec::new();
-    let mut at = 0;
-    while at < raw.len() {
-        let length = usize::from(raw[at]);
-        let string = raw
-            .get(at + 1..at + 1 + length)
+    let mut rest = raw;
+    while let Some((length, after)) = rest.split_first() {
+        let (string, next) = after
+            .split_at_checked(usize::from(*length))
             .ok_or_else(|| protocol_error("a TXT string shorter than its length"))?;
         strings.push(string.to_vec());
-        at += 1 + length;
+        rest = next;
     }
     Ok(strings)
 }
@@ -167,7 +172,15 @@ pub(crate) fn short() -> transport::TransportError {
     protocol_error("a section shorter than its count")
 }
 
+/// `by` bytes past `at`, or refused as running past the message.
+pub(crate) fn past(at: usize, by: usize) -> Result<usize> {
+    at.checked_add(by).ok_or_else(short)
+}
+
 pub(crate) fn field16(bytes: &[u8], at: usize) -> Result<u16> {
-    let pair = bytes.get(at..at + 2).ok_or_else(short)?;
-    Ok(u16::from_be_bytes([pair[0], pair[1]]))
+    let pair = bytes
+        .get(at..)
+        .and_then(<[u8]>::first_chunk)
+        .ok_or_else(short)?;
+    Ok(u16::from_be_bytes(*pair))
 }

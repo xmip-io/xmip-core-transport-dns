@@ -128,8 +128,13 @@ impl Loopback for DnsTransport {
             // well, one loopback timeout past that, because a far end built
             // from a transport with no timeout would otherwise wait here for
             // good; it was unbounded until 2026-09-21.
-            let within = transport.timeout.unwrap_or(LOOPBACK_TIMEOUT) + LOOPBACK_TIMEOUT;
+            let within = transport
+                .timeout
+                .unwrap_or(LOOPBACK_TIMEOUT)
+                .saturating_add(LOOPBACK_TIMEOUT);
             let (tell, told) = mpsc::channel();
+            // A send fails only where `told` is gone, and it outlives both
+            // joins below: no carrier's verdict is dropped.
             let over_udp = {
                 let tell = tell.clone();
                 let transport = transport.clone();
@@ -146,8 +151,12 @@ impl Loopback for DnsTransport {
                 RecvTimeoutError::Disconnected => protocol_error("neither carrier took an update"),
             });
             wake(&woken);
-            drop(over_udp.join());
-            drop(over_tcp.join());
+            // A carrier's thread that panicked is a failed round, as
+            // `transport::loopback::both_ends` tells one.
+            let (udp, tcp) = (over_udp.join(), over_tcp.join());
+            if udp.is_err() || tcp.is_err() {
+                return Err(protocol_error("a carrier's thread panicked"));
+            }
             first??.taken()
         })))
     }
@@ -173,6 +182,7 @@ impl Loopback for DnsTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
     use transport::payload::{edge_payloads, patterned};
 
     #[test]
@@ -197,7 +207,7 @@ mod tests {
         let transport = DnsTransport::loopback();
         assert_eq!(transport.ceiling(), Some(message_ceiling()));
         for (name, bytes) in edge_payloads() {
-            assert!(transport.refuses(&bytes).is_none(), "{name}");
+            assert_matches!(transport.refuses(&bytes), None, "{name}");
             let arrived = transport
                 .round(&bytes)
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
