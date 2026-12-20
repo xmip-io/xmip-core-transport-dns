@@ -14,7 +14,7 @@ A Receive Location with a `zone` takes updates to that zone alone; one without t
 
 ## Sending
 
-A send target is `dns://host:53/<name>?zone=<zone>`, read by `net::Target` in [xmip-core-library-net](https://github.com/xmip-io/xmip-core-library-net), or `host:port` with the Location's `zone` and `name`. Over UDP the update and its answer go through one socket per address family, bound on the first send and kept (`transport::sender::Sender`), a late answer read off before the next request; over TCP each update connects anew (open problem 315). A message is at most 4,096 bytes over UDP with EDNS (`UDP_EDNS`) and 65,535 over TCP (`MAX_MESSAGE`); a larger Stream is refused in words. A send gathers the whole body, since one update carries it.
+A send target is `dns://host:53/<name>?zone=<zone>`, read by `net::Target` in [xmip-core-library-net](https://github.com/xmip-io/xmip-core-library-net), or `host:port` with the Location's `zone` and `name`. Over UDP the update and its answer go through one socket per address family, bound on the first send and kept (`transport::sender::Sender`), a late answer read off before the next request; over TCP the sender reuses a quiet connection to the same server with the same timeout. Each update waits for its own answer. A malformed or mismatched answer, a refusal or a lost connection discards the session. The pool never repeats the update itself. A message is at most 4,096 bytes over UDP with EDNS (`UDP_EDNS`) and 65,535 over TCP (`MAX_MESSAGE`); a larger Stream is refused in words. A send gathers the whole body, since one update carries it.
 
 ## Acknowledgement
 

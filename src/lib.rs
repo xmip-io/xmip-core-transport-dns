@@ -88,6 +88,8 @@ pub struct DnsTransport {
     next_id: AtomicU16,
     /// The socket every update over UDP leaves from, bound once.
     sender: Sender,
+    /// Clones may set different timeouts. Never borrow a socket with another deadline.
+    updates: transport::Pool<Updates, (String, Option<Duration>)>,
     /// What its open binds for the carrier, and every receive
     /// takes from: the datagram socket, or the listener and the clients'
     /// connections kept open on it between their updates.
@@ -108,6 +110,7 @@ impl Clone for DnsTransport {
             timeout: self.timeout,
             next_id: AtomicU16::new(self.next_id.load(Ordering::Relaxed)),
             sender: self.sender.clone(),
+            updates: self.updates.clone(),
             datagrams: self.datagrams.clone(),
             connections: self.connections.clone(),
         }
@@ -128,6 +131,7 @@ impl DnsTransport {
             timeout: None,
             next_id: AtomicU16::new(1),
             sender: Sender::new(),
+            updates: transport::Pool::new(),
             datagrams: Kept::new(),
             connections: Serving::new(),
         }
@@ -167,7 +171,7 @@ impl DnsTransport {
         let (address, name, zone) = self.resolve(target);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut update = Message::update_adding_txt(id, &zone, name, payload);
-        let response = match self.carrier {
+        match self.carrier {
             Carrier::Udp => {
                 update = update.with_edns();
                 let bytes = message::encode(&update)?;
@@ -187,19 +191,25 @@ impl DnsTransport {
                     let read = socket
                         .recv(&mut buffer)
                         .map_err(|e| classify("awaiting the answer", &e))?;
-                    message::decode(buffer.get(..read).unwrap_or_default())
-                })?
+                    Self::answered(id, message::decode(buffer.get(..read).unwrap_or_default())?)
+                })
             }
             Carrier::Tcp => {
                 let bytes = message::encode(&update)?;
-                // The connect is bounded as well as the reads. It was bare
-                // until 2026-09-21, and a machine out of ephemeral ports
-                // waited without end.
-                let mut stream = socket::connect_tcp(address, self.timeout)?;
-                write_framed(&mut stream, &bytes)?;
-                read_framed(&mut stream)?
+                self.updates.exchange_once(
+                    &(address.to_string(), self.timeout),
+                    || socket::connect_tcp(address, self.timeout).map(Updates),
+                    |session| {
+                        write_framed(&mut session.0, &bytes)?;
+                        Self::answered(id, read_framed(&mut session.0)?)
+                    },
+                )
             }
-        };
+        }
+    }
+
+    /// Only a complete, matching success returns a TCP connection to the pool.
+    fn answered(id: u16, response: Message) -> Result<Message> {
         if response.id != id {
             return Err(protocol_error("an answer to another message"));
         }
@@ -226,6 +236,18 @@ impl DnsTransport {
             named.path()
         };
         (named.authority(), name, zone)
+    }
+}
+
+/// One outstanding update at a time. Bytes left before the next request
+/// cannot be its answer, so discard that connection as well as a closed one.
+#[cfg(feature = "default")]
+struct Updates(std::net::TcpStream);
+
+#[cfg(feature = "default")]
+impl transport::Pooled for Updates {
+    fn usable(&mut self) -> bool {
+        transport::pool::quiet(&self.0)
     }
 }
 
@@ -409,6 +431,64 @@ mod tests {
     fn node() -> DnsTransport {
         DnsTransport::new("127.0.0.1:0", "xmip.example.", "probe.xmip.example.")
             .timing_out_after(Duration::from_secs(2))
+    }
+
+    #[test]
+    fn a_hundred_tcp_updates_share_one_connection() {
+        let receiver = node().over(Carrier::Tcp);
+        let address = receiver
+            .connections
+            .bound(|| receiver.bind_tcp())
+            .expect("bound")
+            .to_string();
+        let sending = std::thread::spawn(move || {
+            let sender = node().over(Carrier::Tcp);
+            for number in 0..100u8 {
+                sender.send(&address, &[number]).expect("answered");
+            }
+        });
+        let mut peers = std::collections::BTreeSet::new();
+        for number in 0..100u8 {
+            let mut arrived = receiver.receive().expect("an update");
+            let taken = arrived.remove(0).taken().expect("answered NOERROR");
+            assert_eq!(taken.bytes, [number]);
+            peers.insert(
+                taken
+                    .origin_uri
+                    .split('/')
+                    .nth(2)
+                    .expect("peer")
+                    .to_string(),
+            );
+        }
+        sending.join().expect("sent all");
+        assert_eq!(peers.len(), 1);
+    }
+
+    #[test]
+    fn a_lost_answer_on_a_kept_connection_does_not_repeat_the_update() {
+        let (listener, address) = node().bind_tcp().expect("bound");
+        let sender = node().over(Carrier::Tcp);
+        let serving = std::thread::spawn(move || {
+            let within = Some(Duration::from_secs(2));
+            let (mut first, _) = socket::accept_tcp(&listener, within).expect("first");
+            let update = read_framed(&mut first).expect("first update");
+            let answer = update.response(message::RCODE_NOERROR);
+            write_framed(&mut first, &message::encode(&answer).expect("encoded")).expect("answer");
+            let lost = read_framed(&mut first).expect("second update");
+            drop(first);
+            let (mut next, _) = socket::accept_tcp(&listener, within).expect("reconnect");
+            let third = read_framed(&mut next).expect("third update");
+            assert_ne!(third.id, lost.id, "replayed the second update");
+            let answer = third.response(message::RCODE_NOERROR);
+            write_framed(&mut next, &message::encode(&answer).expect("encoded")).expect("answer");
+        });
+        sender.send(&address, b"one").expect("first");
+        sender.send(&address, b"two").expect_err("lost reply");
+        assert_eq!(sender.updates.opened(), 1);
+        sender.send(&address, b"three").expect("new connection");
+        assert_eq!(sender.updates.opened(), 2);
+        serving.join().expect("served");
     }
 
     #[test]
