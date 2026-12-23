@@ -77,7 +77,12 @@ impl DnsTransport {
     /// listener that lands in such a block lands there for every retry
     /// (2026-10-14, error 10013 on all sixteen).
     fn bind_both(&self) -> Result<(UdpSocket, TcpListener, String)> {
-        for _ in 0..16 {
+        // The two available port ranges may overlap only beyond a whole
+        // block of excluded ports. Bound setup by the probe's own budget,
+        // never retry an update, and leave fixed addresses alone.
+        let started = std::time::Instant::now();
+        let budget = self.timeout.unwrap_or(LOOPBACK_TIMEOUT);
+        loop {
             let (listener, address) = self.bind_tcp()?;
             if let Ok((socket, _)) = socket::bind_udp(&address, self.timeout) {
                 return Ok((socket, listener, address));
@@ -87,10 +92,14 @@ impl DnsTransport {
             if let Ok((listener, _)) = socket::bind_tcp(&address) {
                 return Ok((socket, listener, address));
             }
+            drop(socket);
+            if !self.bind.ends_with(":0") || started.elapsed() >= budget {
+                return Err(protocol_error(
+                    "no port was free for the datagram socket and the listener at once",
+                ));
+            }
+            std::thread::yield_now();
         }
-        Err(protocol_error(
-            "no port was free for the datagram socket and the listener at once",
-        ))
     }
 }
 
@@ -184,6 +193,15 @@ mod tests {
     use super::*;
     use std::assert_matches;
     use transport::payload::{edge_payloads, patterned};
+
+    #[test]
+    fn the_two_carriers_hold_the_same_local_endpoint() {
+        let (socket, listener, address) = DnsTransport::loopback().bind_both().expect("bound");
+        let udp = socket.local_addr().expect("UDP endpoint");
+        assert_eq!(udp, listener.local_addr().expect("TCP endpoint"));
+        assert_ne!(udp.port(), 0);
+        assert_eq!(udp.to_string(), address);
+    }
 
     #[test]
     fn the_loopback_sends_one_update_and_takes_its_payload() {
