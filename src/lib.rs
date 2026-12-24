@@ -552,6 +552,27 @@ mod tests {
     }
 
     #[test]
+    fn a_rejected_packet_leaves_the_same_listener_ready_for_a_valid_update() {
+        let far = node();
+        let (socket, address) = far.bind_udp().expect("binding");
+        let (sender, _) = socket::bind_udp("127.0.0.1:0", None).expect("sender");
+        sender.send_to(&[0], &address).expect("short datagram");
+        let mut rejected = transport::Turned::new();
+        let read = || far.receive_datagram(&socket).map(|arrival| vec![arrival]);
+        assert_eq!(
+            transport::turned::receive(read, &mut rejected)
+                .expect("discard")
+                .len(),
+            0
+        );
+        assert_eq!(rejected.callers.len(), 1);
+        let sent = std::thread::spawn(move || node().send(&address, b"next"));
+        let mut valid = transport::turned::receive(read, &mut rejected).expect("next");
+        assert_eq!(valid.remove(0).taken().expect("answer").bytes, b"next");
+        sent.join().expect("sender").expect("sent");
+    }
+
+    #[test]
     fn an_update_over_udp_carries_the_payload_and_is_answered() {
         let far_end = node();
         let (socket, address) = far_end.bind_udp().expect("binding");
