@@ -169,7 +169,10 @@ impl DnsTransport {
     /// an rcode that is not NOERROR — REFUSED is permanent, SERVFAIL retryable.
     pub fn update(&self, target: &str, payload: &[u8]) -> Result<Message> {
         let (address, name, zone) = self.resolve(target);
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = match self.carrier {
+            Carrier::Udp => u16::from_be_bytes(codec::random::array()),
+            Carrier::Tcp => self.next_id.fetch_add(1, Ordering::Relaxed),
+        };
         let mut update = Message::update_adding_txt(id, &zone, name, payload);
         match self.carrier {
             Carrier::Udp => {
@@ -188,9 +191,12 @@ impl DnsTransport {
                         .send_to(&bytes, peer)
                         .map_err(|e| classify("sending the update", &e))?;
                     let mut buffer = vec![0u8; UDP_EDNS];
-                    let read = socket
-                        .recv(&mut buffer)
+                    let (read, from) = socket
+                        .recv_from(&mut buffer)
                         .map_err(|e| classify("awaiting the answer", &e))?;
+                    if from != peer {
+                        return Err(protocol_error("DNS answer from another endpoint"));
+                    }
                     Self::answered(id, message::decode(buffer.get(..read).unwrap_or_default())?)
                 })
             }
@@ -210,7 +216,10 @@ impl DnsTransport {
 
     /// Only a complete, matching success returns a TCP connection to the pool.
     fn answered(id: u16, response: Message) -> Result<Message> {
-        if response.id != id {
+        if response.id != id
+            || !response.is_response()
+            || response.opcode() != message::OPCODE_UPDATE
+        {
             return Err(protocol_error("an answer to another message"));
         }
         match response.rcode() {
@@ -570,6 +579,15 @@ mod tests {
         let mut valid = transport::turned::receive(read, &mut rejected).expect("next");
         assert_eq!(valid.remove(0).taken().expect("answer").bytes, b"next");
         sent.join().expect("sender").expect("sent");
+    }
+
+    #[test]
+    fn a_matching_id_does_not_make_a_request_an_answer() {
+        let request = Message::update_adding_txt(7, "example.", "a.example.", b"value");
+        assert!(DnsTransport::answered(7, request.clone()).is_err());
+        let mut wrong = request.response(message::RCODE_NOERROR);
+        wrong.flags = 0x8000;
+        assert!(DnsTransport::answered(7, wrong).is_err());
     }
 
     #[test]

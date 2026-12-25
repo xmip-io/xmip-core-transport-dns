@@ -11,6 +11,8 @@ publish.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+# An independent transaction identifier for each datagram.
+codec = { workspace = true, optional = true }
 # A Technology depends on its parent Capability, never the reverse
 # (repository-model.md). Standard library otherwise: DNS is a twelve-byte header
 # and labels. Its declaration takes the capability's `timeout`
@@ -25,7 +27,7 @@ xcore = { workspace = true }
 [features]
 # The code and its declaration: the transport guide's "The declaration",
 # module/core/capability/transport/doc/adding-a-transport.md.
-default = ["declaration", "dep:net"]
+default = ["declaration", "dep:net", "dep:codec"]
 # The declaration alone.
 declaration = []
 
