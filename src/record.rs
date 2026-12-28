@@ -1,12 +1,13 @@
 //! A resource record, RFC 1035 section 3.2, and what it carries by type —
 //! PTR, SRV, TXT, A and AAAA, the types DNS-SD is made of and a dynamic
-//! update carries — written and read inside a message, where a name in
+//! update carries, and NAPTR, which names a service by rule —
+//! written and read inside a message, where a name in
 //! rdata may point back into the message before it.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::label::{read_name, write_name};
-use transport::error::{Result, protocol_error};
+use transport::error::{Result, TransportError, protocol_error};
 
 pub const TYPE_A: u16 = 1;
 pub const TYPE_SOA: u16 = 6;
@@ -14,6 +15,7 @@ pub const TYPE_PTR: u16 = 12;
 pub const TYPE_TXT: u16 = 16;
 pub const TYPE_AAAA: u16 = 28;
 pub const TYPE_SRV: u16 = 33;
+pub const TYPE_NAPTR: u16 = 35;
 pub const TYPE_OPT: u16 = 41;
 pub const TYPE_ANY: u16 = 255;
 pub const CLASS_IN: u16 = 1;
@@ -42,6 +44,16 @@ pub enum RecordData {
     Txt(Vec<Vec<u8>>),
     A(Ipv4Addr),
     Aaaa(Ipv6Addr),
+    /// RFC 3403 section 4.1: a rule that makes a service's address of a
+    /// name. Its three strings are character strings, bytes as they came.
+    Naptr {
+        order: u16,
+        preference: u16,
+        flags: Vec<u8>,
+        services: Vec<u8>,
+        regexp: Vec<u8>,
+        replacement: String,
+    },
     /// Any other type or class, as it came.
     Other(Vec<u8>),
 }
@@ -60,7 +72,7 @@ pub struct Record {
 /// Write the rdata `data` is written as onto `out`.
 ///
 /// # Errors
-/// A name too long, or a TXT string over 255 bytes.
+/// A name too long, or a character string over 255 bytes.
 pub(crate) fn write_rdata(out: &mut Vec<u8>, data: &RecordData) -> Result<()> {
     match data {
         RecordData::Ptr(target) => write_name(out, target)?,
@@ -75,13 +87,25 @@ pub(crate) fn write_rdata(out: &mut Vec<u8>, data: &RecordData) -> Result<()> {
             }
             write_name(out, target)?;
         }
+        RecordData::Naptr {
+            order,
+            preference,
+            flags,
+            services,
+            regexp,
+            replacement,
+        } => {
+            for value in [order, preference] {
+                out.extend_from_slice(&value.to_be_bytes());
+            }
+            for string in [flags, services, regexp] {
+                write_string(out, string)?;
+            }
+            write_name(out, replacement)?;
+        }
         RecordData::Txt(strings) => {
             for string in strings {
-                let length = u8::try_from(string.len()).map_err(|over| {
-                    protocol_error(format!("a TXT string over 255 bytes: {over}"))
-                })?;
-                out.push(length);
-                out.extend_from_slice(string);
+                write_string(out, string)?;
             }
         }
         RecordData::A(address) => out.extend_from_slice(&address.octets()),
@@ -138,6 +162,7 @@ fn read_data(bytes: &[u8], start: usize, raw: &[u8], kind: u16) -> Result<Record
             port: field16(raw, 4)?,
             target: read_name(bytes, past(start, 6)?)?.0,
         },
+        TYPE_NAPTR => read_naptr(bytes, start, raw)?,
         TYPE_TXT => RecordData::Txt(read_strings(raw)?),
         TYPE_A => {
             let octets = raw
@@ -155,20 +180,53 @@ fn read_data(bytes: &[u8], start: usize, raw: &[u8], kind: u16) -> Result<Record
     })
 }
 
+fn read_naptr(bytes: &[u8], start: usize, raw: &[u8]) -> Result<RecordData> {
+    let mut rest = raw.get(4..).ok_or_else(short)?;
+    let mut string = || {
+        let (string, next) = read_string(rest)?;
+        rest = next;
+        Ok::<_, TransportError>(string.to_vec())
+    };
+    let (flags, services, regexp) = (string()?, string()?, string()?);
+    let at = past(start, raw.len().saturating_sub(rest.len()))?;
+    Ok(RecordData::Naptr {
+        order: field16(raw, 0)?,
+        preference: field16(raw, 2)?,
+        flags,
+        services,
+        regexp,
+        replacement: read_name(bytes, at)?.0,
+    })
+}
+
 fn read_strings(raw: &[u8]) -> Result<Vec<Vec<u8>>> {
     let mut strings = Vec::new();
     let mut rest = raw;
-    while let Some((length, after)) = rest.split_first() {
-        let (string, next) = after
-            .split_at_checked(usize::from(*length))
-            .ok_or_else(|| protocol_error("a TXT string shorter than its length"))?;
+    while !rest.is_empty() {
+        let (string, next) = read_string(rest)?;
         strings.push(string.to_vec());
         rest = next;
     }
     Ok(strings)
 }
 
-pub(crate) fn short() -> transport::TransportError {
+/// The character string `raw` opens with, and what follows it.
+fn read_string(raw: &[u8]) -> Result<(&[u8], &[u8])> {
+    raw.split_first()
+        .and_then(|(length, after)| after.split_at_checked(usize::from(*length)))
+        .ok_or_else(|| protocol_error("a character string shorter than its length"))
+}
+
+/// Write `string` as a character string, its length before it.
+fn write_string(out: &mut Vec<u8>, string: &[u8]) -> Result<()> {
+    let length = u8::try_from(string.len())
+        .map_err(|over| protocol_error(format!("a character string over 255 bytes: {over}")))?;
+    out.push(length);
+    out.extend_from_slice(string);
+    Ok(())
+}
+
+pub(crate) fn short() -> TransportError {
     protocol_error("a section shorter than its count")
 }
 

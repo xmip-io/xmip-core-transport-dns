@@ -37,8 +37,12 @@
 //! **Built with its `declaration` feature alone** the crate is
 //! [`declaration`].
 
+#[cfg(feature = "default")]
+pub mod asking;
 #[cfg(feature = "declaration")]
 pub mod declaration;
+#[cfg(feature = "default")]
+mod framed;
 #[cfg(feature = "default")]
 pub mod label;
 #[cfg(feature = "default")]
@@ -53,12 +57,15 @@ pub mod record;
 #[cfg(feature = "default")]
 use std::{
     borrow::Cow,
-    io::{self, IoSlice, Read, Write},
     net::{TcpListener, UdpSocket},
     sync::atomic::{AtomicU16, Ordering},
     time::Duration,
 };
 
+#[cfg(feature = "default")]
+pub use asking::ask;
+#[cfg(feature = "default")]
+use framed::{read_framed, write_framed};
 #[cfg(feature = "default")]
 pub use loopback::{datagram_ceiling, message_ceiling};
 #[cfg(feature = "default")]
@@ -260,48 +267,6 @@ impl transport::Pooled for Updates {
     }
 }
 
-/// One message with its two-byte length before it, RFC 1035 section 4.2.2.
-#[cfg(feature = "default")]
-fn read_framed(stream: &mut impl Read) -> Result<Message> {
-    let mut length = [0u8; 2];
-    stream
-        .read_exact(&mut length)
-        .map_err(|e| classify("reading the length", &e))?;
-    let mut bytes = vec![0u8; usize::from(u16::from_be_bytes(length))];
-    stream
-        .read_exact(&mut bytes)
-        .map_err(|e| classify("reading the message", &e))?;
-    message::decode(&bytes)
-}
-
-#[cfg(feature = "default")]
-fn write_framed(stream: &mut impl Write, bytes: &[u8]) -> Result<()> {
-    let length = u16::try_from(bytes.len()).map_err(|over| {
-        protocol_error(format!(
-            "a message over what its length prefix holds: {over}"
-        ))
-    })?;
-    let length = length.to_be_bytes();
-    // The length and the message go out in one write, one segment where the
-    // stream takes both; the flush stays, the peer answering each message.
-    let mut parts = [IoSlice::new(&length), IoSlice::new(bytes)];
-    let mut left: &mut [IoSlice<'_>] = &mut parts;
-    while !left.is_empty() {
-        match stream.write_vectored(left) {
-            Ok(0) => {
-                let ended = io::Error::from(io::ErrorKind::WriteZero);
-                return Err(classify("writing the message", &ended));
-            }
-            Ok(written) => IoSlice::advance_slices(&mut left, written),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(classify("writing the message", &e)),
-        }
-    }
-    stream
-        .flush()
-        .map_err(|e| classify("flushing the message", &e))
-}
-
 #[cfg(feature = "default")]
 impl Transport for DnsTransport {
     fn name(&self) -> &'static str {
@@ -355,6 +320,10 @@ impl Transport for DnsTransport {
         transport::Sending::Gathered("one DNS UPDATE message carries the whole body")
     }
 
+    fn taking(&self) -> transport::Taking {
+        transport::Taking::Whole("one DNS message carries the whole body")
+    }
+
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
         let bytes: &[u8] = &outgoing.gather()?;
         self.update(target, bytes).map(|_| ())
@@ -401,6 +370,7 @@ impl Configured for DnsTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use std::net::TcpStream;
     use xcore::settings::{Applies, given};
 

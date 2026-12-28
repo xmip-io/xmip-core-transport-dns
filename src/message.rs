@@ -26,6 +26,8 @@ const FLAG_AUTHORITATIVE: u16 = 0x0400;
 pub const OPCODE_UPDATE: u16 = 5;
 pub const RCODE_NOERROR: u16 = 0;
 pub const RCODE_SERVFAIL: u16 = 2;
+/// No such name.
+pub const RCODE_NXDOMAIN: u16 = 3;
 pub const RCODE_NOTIMP: u16 = 4;
 pub const RCODE_REFUSED: u16 = 5;
 
@@ -182,7 +184,7 @@ impl Message {
 /// written, which every resolver accepts.
 ///
 /// # Errors
-/// A label over 63 bytes, a name over 255, a TXT string over 255, rdata
+/// A label over 63 bytes, a name over 255, a character string over 255, rdata
 /// over 65535, or a message over [`MAX_MESSAGE`].
 pub fn encode(message: &Message) -> Result<Vec<u8>> {
     let mut out = Vec::new();
